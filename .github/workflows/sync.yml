@@ -151,3 +151,49 @@ jobs:
             echo '::error::OpenRouter synchronization is partial or failed. Fresh source results and explicit stale references are archived; see the manifest and summary. A failed source is never marked fresh.'
             exit 1
           fi
+      - name: Select only this run's new scan log
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/openrouter-data-scan-log"
+          while IFS= read -r -d '' file; do
+            cp -- "$file" "$RUNNER_TEMP/openrouter-data-scan-log/"
+          done < <(git ls-files --others --exclude-standard -z -- 'logs/*.json')
+      - name: Stage scan log for repository writeback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openrouter-data-scan-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/openrouter-data-scan-log/*.json
+          if-no-files-found: ignore
+          retention-days: 7
+  write-scan-log:
+    needs: sync
+    if: ${{ always() && !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.sync.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Retrieve this run's scan log
+        uses: actions/download-artifact@v4
+        with:
+          name: openrouter-data-scan-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: logs
+      - name: Commit scan log to the default branch
+        env:
+          TARGET_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -- 'logs/*.json'
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore: record OpenRouter Data scan ${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/$TARGET_BRANCH"; then exit 0; fi
+            git pull --rebase origin "$TARGET_BRANCH"
+          done
+          exit 1
